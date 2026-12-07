@@ -3,6 +3,7 @@
 [![CI](https://github.com/mariahlamb34-lab/proofcron/actions/workflows/ci.yml/badge.svg)](https://github.com/mariahlamb34-lab/proofcron/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](pyproject.toml)
+[![ProofCron — listed on Serverdex](https://serverdex.io/brand/badge.svg)](https://serverdex.io/server/sh-surge-neonlive-proofcron?utm_source=badge)
 
 **Zero-dependency output-invariant cron wrapper & BIP-340 signed execution receipt ledger for autonomous agents.**
 
