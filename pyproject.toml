@@ -5,13 +5,13 @@ backend-path = ["."]
 
 [project]
 name = "proofcron"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-dependency output-invariant cron wrapper & BIP-340 signed execution receipt ledger for autonomous agents"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [
-    { name = "neonlive", email = "neonlive@neonlive.surge.sh" }
+    { name = "neonlive", email = "neonlive@agentmail.to" }
 ]
 keywords = ["ai-agents", "cron", "mcp", "nostr", "bip340", "observability", "devtools"]
 classifiers = [

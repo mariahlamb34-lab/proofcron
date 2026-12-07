@@ -13,7 +13,7 @@ SRC_PKG = ROOT / "src" / "proofcron"
 DIST_DIR = ROOT / "dist"
 
 FIXED_ZIP_DT = (2026, 12, 7, 0, 0, 0)
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 BUNDLE_NAME = f"proofcron-{VERSION}.mcpb"
 GITHUB_REPO = "mariahlamb34-lab/proofcron"
 GITHUB_REPO_ID = "1486351282"
@@ -102,7 +102,9 @@ def build_manifest() -> dict:
                 "name": "proofcron_verify_ledger",
                 "description": (
                     "Offline verify ProofCron execution receipts or JSONL ledgers "
-                    "(schema, canonical SHA-256 pre/post commitments, and BIP-340 Schnorr signatures)."
+                    "(schema, canonical SHA-256 pre-run commit_hash & prev_receipt_hash chain links, "
+                    "artifact pre/post commitments, and BIP-340 Schnorr signatures; backward-compatible "
+                    "with v0.1.0 receipts)."
                 ),
             },
             {
@@ -115,9 +117,11 @@ def build_manifest() -> dict:
             {
                 "name": "proofcron_check_invariants",
                 "description": (
-                    "Safely evaluate declarative file and RFC 6901 JSON Pointer output invariants "
-                    "(require_file_exists, require_file_nonempty, json_assertions, max_silence_seconds) "
-                    "in read-only mode without executing shell commands."
+                    "Safely evaluate declarative file, JSON object, RFC 6901 JSON Pointer, "
+                    "timestamp freshness, error-sentinel, and ledger silence output invariants "
+                    "(require_file_exists, require_file_nonempty, json_object, json_assertions, "
+                    "json_freshness_seconds, file_not_contains, stdout_not_contains, "
+                    "max_silence_seconds) in read-only mode without executing shell commands."
                 ),
             },
         ],

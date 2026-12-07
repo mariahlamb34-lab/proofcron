@@ -20,7 +20,9 @@ def get_mcp_tools_schema() -> list[dict[str, Any]]:
             "name": "proofcron_verify_ledger",
             "description": (
                 "Offline verify ProofCron execution receipts or JSONL ledgers "
-                "(schema, canonical SHA-256 pre/post commitments, and BIP-340 Schnorr signatures)."
+                "(schema, canonical SHA-256 pre-run commit_hash & prev_receipt_hash chain links, "
+                "artifact pre/post commitments, and BIP-340 Schnorr signatures; backward-compatible "
+                "with v0.1.0 receipts)."
             ),
             "inputSchema": {
                 "type": "object",
@@ -65,9 +67,11 @@ def get_mcp_tools_schema() -> list[dict[str, Any]]:
         {
             "name": "proofcron_check_invariants",
             "description": (
-                "Safely evaluate declarative file and RFC 6901 JSON Pointer output invariants "
-                "(require_file_exists, require_file_nonempty, json_assertions, max_silence_seconds) "
-                "in read-only mode without executing shell commands."
+                "Safely evaluate declarative file, JSON object, RFC 6901 JSON Pointer, "
+                "timestamp freshness, error-sentinel, and ledger silence output invariants "
+                "(require_file_exists, require_file_nonempty, json_object, json_assertions, "
+                "json_freshness_seconds, file_not_contains, stdout_not_contains, "
+                "max_silence_seconds) in read-only mode without executing shell commands."
             ),
             "inputSchema": {
                 "type": "object",
@@ -79,6 +83,84 @@ def get_mcp_tools_schema() -> list[dict[str, Any]]:
                     "spec": {
                         "type": "object",
                         "description": "Inline invariant specification object.",
+                        "properties": {
+                            "require_file_exists": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "require_file_nonempty": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "json_object": {
+                                "description": "File paths or 'stdout' that must parse as a JSON object.",
+                                "oneOf": [
+                                    {"type": "boolean"},
+                                    {"type": "string"},
+                                    {"type": "array", "items": {"type": "string"}},
+                                ],
+                            },
+                            "json_assertions": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": {"type": "string"},
+                                        "pointer": {"type": "string"},
+                                        "op": {"type": "string"},
+                                        "value": {},
+                                    },
+                                    "required": ["path"],
+                                },
+                            },
+                            "json_freshness_seconds": {
+                                "type": "array",
+                                "description": (
+                                    "Verify an ISO-8601 UTC timestamp or Unix epoch at a JSON Pointer "
+                                    "is within max_age_seconds of evaluation time."
+                                ),
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": {"type": "string"},
+                                        "pointer": {"type": "string"},
+                                        "max_age_seconds": {"type": "number"},
+                                        "allow_future_seconds": {"type": "number"},
+                                    },
+                                    "required": ["path", "max_age_seconds"],
+                                },
+                            },
+                            "file_not_contains": {
+                                "description": "Error sentinel substrings forbidden in output files.",
+                                "oneOf": [
+                                    {"type": "object"},
+                                    {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "path": {"type": "string"},
+                                                "substring": {"type": "string"},
+                                                "substrings": {
+                                                    "type": "array",
+                                                    "items": {"type": "string"},
+                                                },
+                                            },
+                                            "required": ["path"],
+                                        },
+                                    },
+                                ],
+                            },
+                            "stdout_not_contains": {
+                                "description": "Error sentinel substrings forbidden in captured stdout.",
+                                "oneOf": [
+                                    {"type": "string"},
+                                    {"type": "array", "items": {"type": "string"}},
+                                ],
+                            },
+                            "max_silence_seconds": {"type": "number"},
+                        },
+                        "additionalProperties": True,
                     },
                     "workdir": {
                         "type": "string",
@@ -87,6 +169,10 @@ def get_mcp_tools_schema() -> list[dict[str, Any]]:
                     "ledger_path": {
                         "type": "string",
                         "description": "Optional receipt ledger path for max_silence_seconds checks.",
+                    },
+                    "stdout": {
+                        "type": "string",
+                        "description": "Optional captured stdout string for read-only stdout invariants (json_object, json_freshness_seconds, stdout_not_contains).",
                     },
                 },
                 "additionalProperties": False,
@@ -142,7 +228,13 @@ def _dispatch_tool_call(
         ledger_arg = arguments.get("ledger_path") or (
             str(default_ledger) if default_ledger else None
         )
-        res = check_invariants_readonly(loaded_spec, workdir=wd, ledger_path=ledger_arg)
+        stdout_arg = arguments.get("stdout")
+        res = check_invariants_readonly(
+            loaded_spec,
+            workdir=wd,
+            ledger_path=ledger_arg,
+            stdout=str(stdout_arg) if stdout_arg is not None else None,
+        )
         return {
             "content": [{"type": "text", "text": json.dumps(res, indent=2)}],
             "structuredContent": res,

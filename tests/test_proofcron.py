@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import hashlib
 import io
 import json
 import os
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
 
+from proofcron import __version__
 from proofcron.cli import main as cli_main
 from proofcron.crypto import (
     generate_keypair,
@@ -22,7 +27,16 @@ from proofcron.crypto import (
     schnorr_verify,
 )
 from proofcron.invariants import resolve_json_pointer, snapshot_artifact
-from proofcron.receipt import summarize_ledger_status, verify_receipt_file
+from proofcron.receipt import (
+    build_receipt,
+    canonical_json_bytes,
+    compute_commit_hash,
+    compute_pre_commitment,
+    summarize_ledger_status,
+    utc_iso,
+    verify_receipt_file,
+)
+from proofcron.runner import check_invariants_readonly
 
 
 class ProofCronTestSuite(unittest.TestCase):
@@ -143,6 +157,7 @@ class ProofCronTestSuite(unittest.TestCase):
         self.assertTrue(ver["valid"])
         self.assertEqual(ver["exit_code"], 0)
         self.assertEqual(ver["signed_receipts"], 1)
+        self.assertEqual(ver["chained_receipts"], 1)
 
         rc_ver_cli = cli_main(["verify", str(ledger), "--pubkey", pk.hex()])
         self.assertEqual(rc_ver_cli, 0)
@@ -273,6 +288,363 @@ class ProofCronTestSuite(unittest.TestCase):
         tampered_path.write_text(json.dumps(tampered, indent=2), encoding="utf-8")
         self.assertEqual(cli_main(["verify", str(tampered_path)]), 2)
 
+    def test_commit_hash_chaining_and_tamper_detection(self) -> None:
+        key_file = self.tmp_path / "chain_key.json"
+        cli_main(["keygen", "--out", str(key_file)])
+        sk, pk = load_keyfile(key_file)
+        ledger = self.tmp_path / "chain.jsonl"
+
+        for i in range(3):
+            rc = cli_main(
+                [
+                    "run",
+                    "--job-id",
+                    "chain-job",
+                    "--key",
+                    str(key_file),
+                    "--out-ledger",
+                    str(ledger),
+                    "--stdout-not-contains",
+                    "FATAL",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    f"print('step={i}')",
+                ]
+            )
+            self.assertEqual(rc, 0)
+
+        rows = [json.loads(ln) for ln in ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(rows), 3)
+        self.assertIsNone(rows[0]["prev_receipt_hash"])
+        self.assertEqual(rows[1]["prev_receipt_hash"], rows[0]["msg_sha256"])
+        self.assertEqual(rows[2]["prev_receipt_hash"], rows[1]["msg_sha256"])
+
+        for row in rows:
+            expected_commit = compute_commit_hash(
+                row["job_id"],
+                row["command"],
+                row["workdir"],
+                row["invariant_spec"],
+                row["prev_receipt_hash"],
+                row["started_at"],
+            )
+            self.assertEqual(row["commit_hash"], expected_commit)
+            self.assertNotIn("key_file", row["invariant_spec"])
+
+        ver = verify_receipt_file(ledger, expected_pubkey=pk.hex())
+        self.assertTrue(ver["valid"])
+        self.assertEqual(ver["valid_receipts"], 3)
+        self.assertEqual(ver["chained_receipts"], 3)
+
+        # Case 1: Re-hash & re-sign a receipt with a forged commit_hash -> commit_hash_mismatch
+        forged = {k: v for k, v in rows[0].items() if k not in ("msg_sha256", "signature")}
+        forged["commit_hash"] = "0" * 64
+        digest = hashlib.sha256(canonical_json_bytes(forged)).digest()
+        forged["msg_sha256"] = digest.hex()
+        forged["signature"] = {
+            "scheme": "bip340-schnorr-secp256k1",
+            "pubkey": pk.hex(),
+            "sig": schnorr_sign(digest, sk).hex(),
+        }
+        forged_path = self.tmp_path / "forged_commit.json"
+        forged_path.write_text(json.dumps(forged), encoding="utf-8")
+        ver_forged = verify_receipt_file(forged_path, expected_pubkey=pk.hex())
+        self.assertFalse(ver_forged["valid"])
+        self.assertEqual(ver_forged["exit_code"], 2)
+        self.assertEqual(ver_forged["errors"][0]["error"], "commit_hash_mismatch")
+
+        # Case 2: Delete middle receipt from ledger (chain break) -> prev_receipt_hash_chain_mismatch
+        broken_ledger = self.tmp_path / "broken_chain.jsonl"
+        broken_ledger.write_text(
+            json.dumps(rows[0]) + "\n" + json.dumps(rows[2]) + "\n", encoding="utf-8"
+        )
+        ver_broken = verify_receipt_file(broken_ledger, expected_pubkey=pk.hex())
+        self.assertFalse(ver_broken["valid"])
+        self.assertEqual(ver_broken["exit_code"], 2)
+        self.assertIn("prev_receipt_hash_chain_mismatch", ver_broken["errors"][0]["error"])
+
+    def test_mixed_v010_and_v020_ledger_backward_compatibility(self) -> None:
+        key_file = self.tmp_path / "compat_key.json"
+        cli_main(["keygen", "--out", str(key_file)])
+        sk, pk = load_keyfile(key_file)
+        ledger = self.tmp_path / "mixed.jsonl"
+
+        # Synthesize an authentic signed v0.1.0 receipt (no commit_hash / prev_receipt_hash / invariant_spec)
+        started = utc_iso()
+        pre_commit = compute_pre_commitment("legacy-job", ["echo", "hi"], started, {})
+        legacy_rec = build_receipt(
+            job_id="legacy-job",
+            command=["echo", "hi"],
+            workdir=str(self.tmp_path),
+            started_at=started,
+            finished_at=utc_iso(),
+            duration_ms=12.5,
+            command_exit_code=0,
+            wrapper_exit_code=0,
+            timed_out=False,
+            stdout_bytes=3,
+            stderr_bytes=0,
+            stdout_sha256=hashlib.sha256(b"hi\n").hexdigest(),
+            stderr_sha256=hashlib.sha256(b"").hexdigest(),
+            pre_commitment_sha256=pre_commit,
+            pre_snapshots={},
+            post_snapshots={},
+            invariants=[{"invariant": "expect_exit_code", "target": "command", "verdict": "pass"}],
+            verdict="verified",
+            seckey=sk,
+        )
+        self.assertNotIn("commit_hash", legacy_rec)
+        self.assertNotIn("prev_receipt_hash", legacy_rec)
+        ledger.write_text(json.dumps(legacy_rec, separators=(",", ":")) + "\n", encoding="utf-8")
+
+        # Verify standalone v0.1.0 ledger passes
+        ver_legacy = verify_receipt_file(ledger, expected_pubkey=pk.hex())
+        self.assertTrue(ver_legacy["valid"])
+        self.assertEqual(ver_legacy["chained_receipts"], 0)
+
+        # Append a v0.2.0 receipt onto the existing v0.1.0 ledger
+        rc = cli_main(
+            [
+                "run",
+                "--job-id",
+                "legacy-job",
+                "--key",
+                str(key_file),
+                "--out-ledger",
+                str(ledger),
+                "--",
+                sys.executable,
+                "-c",
+                "print('v0.2.0 run')",
+            ]
+        )
+        self.assertEqual(rc, 0)
+
+        rows = [json.loads(ln) for ln in ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1]["prev_receipt_hash"], rows[0]["msg_sha256"])
+
+        ver_mixed = verify_receipt_file(ledger, expected_pubkey=pk.hex())
+        self.assertTrue(ver_mixed["valid"])
+        self.assertEqual(ver_mixed["exit_code"], 0)
+        self.assertEqual(ver_mixed["valid_receipts"], 2)
+        self.assertEqual(ver_mixed["signed_receipts"], 2)
+        self.assertEqual(ver_mixed["chained_receipts"], 1)
+
+    def test_json_object_invariant_catches_silent_http_200_corruption(self) -> None:
+        out_file = self.tmp_path / "payload.json"
+        ledger = self.tmp_path / "json_obj.jsonl"
+
+        # 1. Valid JSON object in file & stdout -> exit 0
+        rc_ok = cli_main(
+            [
+                "run",
+                "--job-id",
+                "json-obj-ok",
+                "--workdir",
+                str(self.tmp_path),
+                "--json-object",
+                "payload.json",
+                "--json-object",
+                "stdout",
+                "--out-ledger",
+                str(ledger),
+                "--",
+                sys.executable,
+                "-c",
+                f"import pathlib; pathlib.Path({str(out_file)!r}).write_text('{{\"ok\":true}}'); print('{{\"alive\":true}}')",
+            ]
+        )
+        self.assertEqual(rc_ok, 0)
+
+        # 2. Silent HTTP 200 "OK" plain-text body -> exit 3
+        rc_text = cli_main(
+            [
+                "run",
+                "--job-id",
+                "json-obj-plain",
+                "--workdir",
+                str(self.tmp_path),
+                "--json-object",
+                "stdout",
+                "--out-ledger",
+                str(ledger),
+                "--",
+                sys.executable,
+                "-c",
+                "print('OK')",
+            ]
+        )
+        self.assertEqual(rc_text, 3)
+
+        # 3. HTML error page written to file with exit 0 -> exit 3
+        rc_html = cli_main(
+            [
+                "run",
+                "--job-id",
+                "json-obj-html",
+                "--workdir",
+                str(self.tmp_path),
+                "--json-object",
+                "payload.json",
+                "--out-ledger",
+                str(ledger),
+                "--",
+                sys.executable,
+                "-c",
+                f"import pathlib; pathlib.Path({str(out_file)!r}).write_text('<html>502 Bad Gateway</html>')",
+            ]
+        )
+        self.assertEqual(rc_html, 3)
+
+        # 4. JSON array instead of JSON object -> exit 3
+        rc_list = cli_main(
+            [
+                "run",
+                "--job-id",
+                "json-obj-array",
+                "--workdir",
+                str(self.tmp_path),
+                "--json-object",
+                "payload.json",
+                "--out-ledger",
+                str(ledger),
+                "--",
+                sys.executable,
+                "-c",
+                f"import pathlib; pathlib.Path({str(out_file)!r}).write_text('[]')",
+            ]
+        )
+        self.assertEqual(rc_list, 3)
+
+    def test_json_freshness_seconds_iso_and_unix_epoch(self) -> None:
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        fresh_iso = (now_dt - dt.timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        stale_iso = (now_dt - dt.timedelta(seconds=7200)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        fresh_epoch = int(now_dt.timestamp()) - 45
+        stale_epoch = int(now_dt.timestamp()) - 7200
+        future_iso = (now_dt + dt.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        cache_file = self.tmp_path / "cache.json"
+        cache_file.write_text(
+            json.dumps(
+                {
+                    "fresh_iso": fresh_iso,
+                    "stale_iso": stale_iso,
+                    "fresh_epoch": fresh_epoch,
+                    "stale_epoch": stale_epoch,
+                    "future_iso": future_iso,
+                    "bad_bool": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Fresh ISO + fresh Unix epoch pass
+        res_pass = check_invariants_readonly(
+            {
+                "json_freshness_seconds": [
+                    {"path": "cache.json", "pointer": "/fresh_iso", "max_age_seconds": 300},
+                    {"path": "cache.json", "pointer": "/fresh_epoch", "max_age_seconds": 300},
+                ]
+            },
+            workdir=self.tmp_path,
+            now_ts=now_dt.timestamp(),
+        )
+        self.assertTrue(res_pass["ok"])
+        self.assertEqual(res_pass["failed_count"], 0)
+
+        # Stale ISO, stale epoch, future timestamp, and boolean all fail
+        res_fail = check_invariants_readonly(
+            {
+                "json_freshness_seconds": [
+                    {"path": "cache.json", "pointer": "/stale_iso", "max_age_seconds": 300},
+                    {"path": "cache.json", "pointer": "/stale_epoch", "max_age_seconds": 300},
+                    {"path": "cache.json", "pointer": "/future_iso", "max_age_seconds": 300},
+                    {"path": "cache.json", "pointer": "/bad_bool", "max_age_seconds": 300},
+                ]
+            },
+            workdir=self.tmp_path,
+            now_ts=now_dt.timestamp(),
+        )
+        self.assertFalse(res_fail["ok"])
+        self.assertEqual(res_fail["failed_count"], 4)
+        reasons = [inv["reason"] for inv in res_fail["invariants"]]
+        self.assertTrue(reasons[0].startswith("stale_timestamp"))
+        self.assertTrue(reasons[1].startswith("stale_timestamp"))
+        self.assertTrue(reasons[2].startswith("timestamp_in_future"))
+        self.assertEqual(reasons[3], "invalid_timestamp_type:bool")
+
+        # CLI --json-freshness catches stale response on exit-0 command -> exit 3
+        rc_stale_cli = cli_main(
+            [
+                "run",
+                "--workdir",
+                str(self.tmp_path),
+                "--json-freshness",
+                "cache.json#/stale_iso:300",
+                "--",
+                sys.executable,
+                "-c",
+                "print('cached ok')",
+            ]
+        )
+        self.assertEqual(rc_stale_cli, 3)
+
+    def test_stdout_and_file_not_contains_sentinels(self) -> None:
+        resp_file = self.tmp_path / "resp.txt"
+        resp_file.write_text("all clear: 42 records synced\n", encoding="utf-8")
+
+        # Clean stdout & file pass
+        rc_pass = cli_main(
+            [
+                "run",
+                "--workdir",
+                str(self.tmp_path),
+                "--stdout-not-contains",
+                "401 Unauthorized",
+                "--file-not-contains",
+                "resp.txt=502 Bad Gateway",
+                "--",
+                sys.executable,
+                "-c",
+                "print('sync ok')",
+            ]
+        )
+        self.assertEqual(rc_pass, 0)
+
+        # Sentinel in stdout with exit 0 -> exit 3
+        rc_bad_stdout = cli_main(
+            [
+                "run",
+                "--stdout-not-contains",
+                "401 Unauthorized",
+                "--",
+                sys.executable,
+                "-c",
+                "print('warning: 401 Unauthorized from upstream')",
+            ]
+        )
+        self.assertEqual(rc_bad_stdout, 3)
+
+        # Sentinel in file with exit 0 -> exit 3
+        resp_file.write_text("<html>502 Bad Gateway</html>\n", encoding="utf-8")
+        rc_bad_file = cli_main(
+            [
+                "run",
+                "--workdir",
+                str(self.tmp_path),
+                "--file-not-contains",
+                "resp.txt=502 Bad Gateway",
+                "--",
+                sys.executable,
+                "-c",
+                "print('wrote file')",
+            ]
+        )
+        self.assertEqual(rc_bad_file, 3)
+
     def test_status_staleness_and_max_silence_sla(self) -> None:
         ledger = self.tmp_path / "sla.jsonl"
         rc1 = cli_main(
@@ -330,8 +702,11 @@ class ProofCronTestSuite(unittest.TestCase):
         cli_main(["keygen", "--out", str(key_file)])
         _, pk = load_keyfile(key_file)
 
+        now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         artifact = self.tmp_path / "state.json"
-        artifact.write_text(json.dumps({"ok": True, "count": 7}), encoding="utf-8")
+        artifact.write_text(
+            json.dumps({"ok": True, "count": 7, "updated_at": now_iso}), encoding="utf-8"
+        )
         ledger = self.tmp_path / "mcp_receipts.jsonl"
         cli_main(
             [
@@ -349,7 +724,7 @@ class ProofCronTestSuite(unittest.TestCase):
             ]
         )
 
-        # 1. Test newline-delimited JSON-RPC 2.0 sequence
+        # 1. Test newline-delimited JSON-RPC 2.0 sequence including v0.2.0 invariants
         reqs = [
             {
                 "jsonrpc": "2.0",
@@ -385,11 +760,36 @@ class ProofCronTestSuite(unittest.TestCase):
                     "name": "proofcron_check_invariants",
                     "arguments": {
                         "workdir": str(self.tmp_path),
+                        "stdout": '{"status":"healthy"}',
                         "spec": {
                             "require_file_nonempty": ["state.json"],
+                            "json_object": ["state.json", "stdout"],
                             "json_assertions": [
                                 {"path": "state.json", "pointer": "/count", "op": "gte", "value": 5}
                             ],
+                            "json_freshness_seconds": [
+                                {"path": "state.json", "pointer": "/updated_at", "max_age_seconds": 300}
+                            ],
+                            "file_not_contains": [
+                                {"path": "state.json", "substring": "502 Bad Gateway"}
+                            ],
+                            "stdout_not_contains": ["Traceback"],
+                        },
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "proofcron_check_invariants",
+                    "arguments": {
+                        "workdir": str(self.tmp_path),
+                        "stdout": "Traceback (most recent call last)",
+                        "spec": {
+                            "json_object": ["stdout"],
+                            "stdout_not_contains": ["Traceback"],
                         },
                     },
                 },
@@ -404,17 +804,33 @@ class ProofCronTestSuite(unittest.TestCase):
             check=True,
         )
         lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
-        self.assertEqual(len(lines), 5)
+        self.assertEqual(len(lines), 6)
         by_id = {obj["id"]: obj for obj in (json.loads(ln) for ln in lines)}
 
         self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "proofcron")
+        self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], __version__)
+
+        tools = by_id[2]["result"]["tools"]
         self.assertEqual(
-            [t["name"] for t in by_id[2]["result"]["tools"]],
+            [t["name"] for t in tools],
             ["proofcron_verify_ledger", "proofcron_status", "proofcron_check_invariants"],
         )
+        check_spec_props = tools[2]["inputSchema"]["properties"]["spec"]["properties"]
+        for expected_key in (
+            "json_object",
+            "json_freshness_seconds",
+            "file_not_contains",
+            "stdout_not_contains",
+        ):
+            self.assertIn(expected_key, check_spec_props)
+
         self.assertTrue(by_id[3]["result"]["structuredContent"]["valid"])
+        self.assertEqual(by_id[3]["result"]["structuredContent"]["chained_receipts"], 1)
         self.assertFalse(by_id[4]["result"]["structuredContent"]["stale"])
         self.assertTrue(by_id[5]["result"]["structuredContent"]["ok"])
+        self.assertEqual(by_id[5]["result"]["structuredContent"]["checked_count"], 7)
+        self.assertFalse(by_id[6]["result"]["structuredContent"]["ok"])
+        self.assertEqual(by_id[6]["result"]["structuredContent"]["failed_count"], 2)
 
         # 2. Test Content-Length framing
         cl_req = json.dumps({"jsonrpc": "2.0", "id": 77, "method": "ping"}).encode("utf-8")
@@ -428,7 +844,7 @@ class ProofCronTestSuite(unittest.TestCase):
         )
         self.assertTrue(proc_cl.stdout.startswith(b"Content-Length:"))
 
-    def test_directory_snapshot_json_pointer_and_pep517_build(self) -> None:
+    def test_directory_snapshot_json_pointer_and_pep517_metadata(self) -> None:
         sub_dir = self.tmp_path / "artifacts"
         sub_dir.mkdir()
         (sub_dir / "a.txt").write_text("alpha", encoding="utf-8")
@@ -446,8 +862,38 @@ class ProofCronTestSuite(unittest.TestCase):
 
         whl = _pep517.build_wheel(str(self.tmp_path))
         sdist = _pep517.build_sdist(str(self.tmp_path))
-        self.assertTrue((self.tmp_path / whl).is_file())
-        self.assertTrue((self.tmp_path / sdist).is_file())
+        whl_path = self.tmp_path / whl
+        sdist_path = self.tmp_path / sdist
+        self.assertTrue(whl_path.is_file())
+        self.assertTrue(sdist_path.is_file())
+
+        with zipfile.ZipFile(whl_path) as zf:
+            meta_name = [n for n in zf.namelist() if n.endswith("/METADATA")][0]
+            meta_text = zf.read(meta_name).decode("utf-8")
+
+        header_block = meta_text.split("\n\n", 1)[0]
+        self.assertIn(f"Version: {__version__}", header_block)
+        self.assertIn("Author-email: neonlive@agentmail.to", header_block)
+        self.assertIn(
+            "Project-URL: Homepage, https://github.com/mariahlamb34-lab/proofcron",
+            header_block,
+        )
+        self.assertIn(
+            "Project-URL: Repository, https://github.com/mariahlamb34-lab/proofcron.git",
+            header_block,
+        )
+        self.assertIn(
+            "Project-URL: Issues, https://github.com/mariahlamb34-lab/proofcron/issues",
+            header_block,
+        )
+        self.assertIn("Keywords: ai-agents,cron,mcp,nostr,bip340,observability,devtools", header_block)
+        self.assertIn("Classifier: License :: OSI Approved :: MIT License", header_block)
+        self.assertIn("Classifier: Programming Language :: Python :: 3.12", header_block)
+
+        with tarfile.open(sdist_path, "r:gz") as tf:
+            pkg_info_member = [m for m in tf.getmembers() if m.name.endswith("/PKG-INFO")][0]
+            pkg_info_text = tf.extractfile(pkg_info_member).read().decode("utf-8")
+        self.assertEqual(pkg_info_text, meta_text)
 
 
 if __name__ == "__main__":

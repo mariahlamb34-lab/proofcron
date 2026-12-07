@@ -37,6 +37,16 @@ def parse_utc_iso(iso_str: str) -> float:
     return dt.datetime.fromisoformat(s).timestamp()
 
 
+def _is_hex64(val: Any) -> bool:
+    if not isinstance(val, str) or len(val) != 64:
+        return False
+    try:
+        bytes.fromhex(val)
+        return True
+    except ValueError:
+        return False
+
+
 def compute_pre_commitment(
     job_id: str,
     command: list[str],
@@ -50,6 +60,40 @@ def compute_pre_commitment(
         "pre_snapshots": pre_snapshots,
     }
     return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
+def compute_commit_hash(
+    job_id: str,
+    command: list[str],
+    workdir: str,
+    invariant_spec: dict[str, Any],
+    prev_receipt_hash: str | None,
+    started_at: str,
+) -> str:
+    """Compute canonical v0.2.0 pre-run SHA-256 commitment over run inputs and chain tip."""
+    payload = {
+        "job": job_id,
+        "argv": command,
+        "cwd": workdir,
+        "invariant_spec": invariant_spec,
+        "prev_receipt_hash": prev_receipt_hash,
+        "started_at_utc": started_at,
+    }
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
+def get_last_receipt_hash(ledger_path: str | Path | None) -> str | None:
+    """Return the msg_sha256 of the last receipt in an existing ledger, or None."""
+    if ledger_path is None:
+        return None
+    p = Path(ledger_path).expanduser().resolve()
+    if not p.is_file():
+        return None
+    entries, _ = load_receipts_from_path(p)
+    for _, rec in reversed(entries):
+        if isinstance(rec, dict) and _is_hex64(rec.get("msg_sha256")):
+            return str(rec["msg_sha256"]).lower()
+    return None
 
 
 def build_receipt(
@@ -73,6 +117,9 @@ def build_receipt(
     invariants: list[dict[str, Any]],
     verdict: str,
     seckey: bytes | None = None,
+    invariant_spec: dict[str, Any] | None = None,
+    prev_receipt_hash: str | None = None,
+    commit_hash: str | None = None,
 ) -> dict[str, Any]:
     """Build and optionally BIP-340 sign a canonical proofcron.receipt.v1 object."""
     receipt_id = f"pc_{finished_at[:19].replace(':', '').replace('-', '')}_{secrets.token_hex(6)}"
@@ -105,6 +152,13 @@ def build_receipt(
         "invariants": invariants,
     }
 
+    if commit_hash is not None:
+        unsigned["invariant_spec"] = invariant_spec if invariant_spec is not None else {}
+        unsigned["prev_receipt_hash"] = (
+            prev_receipt_hash.lower() if isinstance(prev_receipt_hash, str) else None
+        )
+        unsigned["commit_hash"] = commit_hash.lower()
+
     digest_bytes = hashlib.sha256(canonical_json_bytes(unsigned)).digest()
     msg_sha256 = digest_bytes.hex()
 
@@ -127,7 +181,10 @@ def build_receipt(
 def verify_receipt_dict(
     receipt: Any, expected_pubkey: str | None = None
 ) -> dict[str, Any]:
-    """Offline verify schema, canonical SHA-256 digest, and BIP-340 Schnorr signature."""
+    """Offline verify schema, canonical SHA-256 digest, commitments, and BIP-340 Schnorr signature.
+
+    100% backward-compatible with v0.1.0 receipts that omit commit_hash / prev_receipt_hash.
+    """
     if not isinstance(receipt, dict):
         return {"valid": False, "error": "receipt_not_json_object"}
 
@@ -135,7 +192,7 @@ def verify_receipt_dict(
         return {"valid": False, "error": f"unsupported_schema:{receipt.get('schema')!r}"}
 
     claimed_hash = receipt.get("msg_sha256")
-    if not isinstance(claimed_hash, str) or len(claimed_hash) != 64:
+    if not _is_hex64(claimed_hash):
         return {"valid": False, "error": "missing_or_invalid_msg_sha256"}
 
     unsigned = {
@@ -149,7 +206,7 @@ def verify_receipt_dict(
             "error": f"msg_sha256_mismatch(expected={claimed_hash}, recomputed={recomputed})",
         }
 
-    # Verify pre-run commitment hash integrity as well
+    # Verify v0.1.0/v0.2.0 artifact pre-run commitment hash integrity
     pre_commit = receipt.get("pre_run_commitment_sha256")
     artifacts = receipt.get("artifacts") or {}
     if isinstance(pre_commit, str) and isinstance(artifacts.get("pre"), dict):
@@ -166,9 +223,56 @@ def verify_receipt_dict(
                 "error": "pre_run_commitment_sha256_mismatch",
             }
 
+    # Verify v0.2.0 pre-run commit_hash when present (backward compatible with v0.1.0)
+    has_commit = "commit_hash" in receipt and receipt.get("commit_hash") is not None
+    norm_commit: str | None = None
+    norm_prev_hash: str | None = None
+    if has_commit:
+        raw_commit = receipt.get("commit_hash")
+        if not _is_hex64(raw_commit):
+            return {
+                "valid": False,
+                "receipt_id": receipt.get("receipt_id"),
+                "error": "invalid_commit_hash",
+            }
+        norm_commit = str(raw_commit).lower()
+
+        raw_prev = receipt.get("prev_receipt_hash")
+        if raw_prev is not None:
+            if not _is_hex64(raw_prev):
+                return {
+                    "valid": False,
+                    "receipt_id": receipt.get("receipt_id"),
+                    "error": "invalid_prev_receipt_hash",
+                }
+            norm_prev_hash = str(raw_prev).lower()
+
+        inv_spec = receipt.get("invariant_spec")
+        if not isinstance(inv_spec, dict):
+            return {
+                "valid": False,
+                "receipt_id": receipt.get("receipt_id"),
+                "error": "missing_or_invalid_invariant_spec",
+            }
+
+        recomputed_commit = compute_commit_hash(
+            str(receipt.get("job_id", "")),
+            list(receipt.get("command") or []),
+            str(receipt.get("workdir", "")),
+            inv_spec,
+            raw_prev,
+            str(receipt.get("started_at", "")),
+        )
+        if recomputed_commit != norm_commit:
+            return {
+                "valid": False,
+                "receipt_id": receipt.get("receipt_id"),
+                "error": "commit_hash_mismatch",
+            }
+
     sig_obj = receipt.get("signature")
     norm_expected_pk = expected_pubkey.strip().lower() if expected_pubkey else None
-    if norm_expected_pk and len(norm_expected_pk) != 64:
+    if norm_expected_pk and not _is_hex64(norm_expected_pk):
         return {"valid": False, "error": "invalid_expected_pubkey_length"}
 
     if sig_obj is None:
@@ -181,6 +285,9 @@ def verify_receipt_dict(
         return {
             "valid": True,
             "signed": False,
+            "chained": has_commit,
+            "commit_hash": norm_commit,
+            "prev_receipt_hash": norm_prev_hash,
             "receipt_id": receipt.get("receipt_id"),
             "verdict": receipt.get("verdict"),
             "pubkey": None,
@@ -223,6 +330,9 @@ def verify_receipt_dict(
     return {
         "valid": True,
         "signed": True,
+        "chained": has_commit,
+        "commit_hash": norm_commit,
+        "prev_receipt_hash": norm_prev_hash,
         "receipt_id": receipt.get("receipt_id"),
         "verdict": receipt.get("verdict"),
         "pubkey": pk_hex,
@@ -260,7 +370,7 @@ def load_receipts_from_path(path: str | Path) -> tuple[list[tuple[int, Any]], li
 def verify_receipt_file(
     path: str | Path, expected_pubkey: str | None = None
 ) -> dict[str, Any]:
-    """Verify all receipts in a .json or .jsonl file; exit_code 0 if valid, 2 on tamper/failure."""
+    """Verify all receipts and hash-chain continuity in a .json or .jsonl file; exit 2 on failure."""
     p = Path(path).expanduser().resolve()
     if not p.is_file():
         return {
@@ -270,6 +380,7 @@ def verify_receipt_file(
             "total_receipts": 0,
             "valid_receipts": 0,
             "signed_receipts": 0,
+            "chained_receipts": 0,
             "errors": [{"line_no": 0, "error": f"file_not_found:{p}"}],
         }
 
@@ -277,14 +388,12 @@ def verify_receipt_file(
     failures: list[dict[str, Any]] = list(parse_errors)
     valid_count = 0
     signed_count = 0
+    chained_count = 0
+    prev_msg_sha256: str | None = None
 
     for line_no, rec in entries:
         res = verify_receipt_dict(rec, expected_pubkey=expected_pubkey)
-        if res["valid"]:
-            valid_count += 1
-            if res.get("signed"):
-                signed_count += 1
-        else:
+        if not res["valid"]:
             failures.append(
                 {
                     "line_no": line_no,
@@ -292,6 +401,33 @@ def verify_receipt_file(
                     "error": res["error"],
                 }
             )
+            if isinstance(rec, dict) and _is_hex64(rec.get("msg_sha256")):
+                prev_msg_sha256 = str(rec["msg_sha256"]).lower()
+            continue
+
+        # Verify ledger hash-chain continuity on v0.2.0 receipts (line 2+)
+        if res.get("chained") and prev_msg_sha256 is not None:
+            rec_prev = res.get("prev_receipt_hash")
+            if rec_prev != prev_msg_sha256:
+                failures.append(
+                    {
+                        "line_no": line_no,
+                        "receipt_id": res.get("receipt_id"),
+                        "error": (
+                            f"prev_receipt_hash_chain_mismatch"
+                            f"(expected={prev_msg_sha256}, got={rec_prev})"
+                        ),
+                    }
+                )
+                prev_msg_sha256 = str(rec["msg_sha256"]).lower()
+                continue
+
+        valid_count += 1
+        if res.get("signed"):
+            signed_count += 1
+        if res.get("chained"):
+            chained_count += 1
+        prev_msg_sha256 = str(rec["msg_sha256"]).lower()
 
     all_ok = len(entries) > 0 and len(failures) == 0
     return {
@@ -301,6 +437,7 @@ def verify_receipt_file(
         "total_receipts": len(entries),
         "valid_receipts": valid_count,
         "signed_receipts": signed_count,
+        "chained_receipts": chained_count,
         "errors": failures,
     }
 

@@ -14,6 +14,35 @@ from .receipt import summarize_ledger_status, verify_receipt_file
 from .runner import execute_job, load_job_spec
 
 
+def _parse_file_not_contains_arg(raw: str) -> dict[str, str]:
+    if "=" not in raw:
+        raise ValueError(
+            f"--file-not-contains expects 'PATH=SUBSTRING', got: {raw!r}"
+        )
+    path_part, sub_part = raw.split("=", 1)
+    if not path_part.strip() or not sub_part:
+        raise ValueError(
+            f"--file-not-contains requires non-empty path and substring, got: {raw!r}"
+        )
+    return {"path": path_part.strip(), "substring": sub_part}
+
+
+def _parse_json_freshness_arg(raw: str) -> dict[str, Any]:
+    if "#" not in raw or ":" not in raw:
+        raise ValueError(
+            f"--json-freshness expects 'PATH#POINTER:MAX_AGE_SECONDS', got: {raw!r}"
+        )
+    path_part, rest = raw.split("#", 1)
+    ptr_part, age_part = rest.rsplit(":", 1)
+    if not path_part.strip():
+        raise ValueError(f"--json-freshness missing target path: {raw!r}")
+    return {
+        "path": path_part.strip(),
+        "pointer": ptr_part,
+        "max_age_seconds": float(age_part),
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="proofcron",
@@ -57,6 +86,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--stdout-regex", default=None, help="Regex that must match stdout.")
     p_run.add_argument("--forbid-stdout-regex", default=None, help="Regex forbidden in stdout.")
     p_run.add_argument(
+        "--stdout-not-contains",
+        action="append",
+        default=None,
+        help="Literal error sentinel string forbidden in stdout (repeatable).",
+    )
+    p_run.add_argument(
+        "--file-not-contains",
+        action="append",
+        default=None,
+        help="Literal error sentinel forbidden in a file, formatted PATH=SUBSTRING (repeatable).",
+    )
+    p_run.add_argument(
+        "--json-object",
+        action="append",
+        default=None,
+        help="Target file path or 'stdout' that must parse as a JSON object (repeatable).",
+    )
+    p_run.add_argument(
+        "--json-freshness",
+        action="append",
+        default=None,
+        help="Timestamp freshness rule formatted PATH#POINTER:MAX_AGE_SECONDS (repeatable).",
+    )
+    p_run.add_argument(
         "--require-file-changed",
         action="append",
         default=None,
@@ -90,7 +143,7 @@ def build_parser() -> argparse.ArgumentParser:
     # proofcron verify
     p_ver = sub.add_parser(
         "verify",
-        help="Offline verify receipt schema, canonical SHA-256 digest, and BIP-340 signatures.",
+        help="Offline verify receipt schema, canonical SHA-256 commitments, chain links, and BIP-340 signatures.",
     )
     p_ver.add_argument("target", help="Path to a receipt .json or .jsonl ledger.")
     p_ver.add_argument("--pubkey", default=None, help="Expected 64-hex BIP-340 x-only pubkey.")
@@ -153,6 +206,57 @@ def _merge_run_spec(spec: dict[str, Any], args: argparse.Namespace) -> dict[str,
             existing = list(merged.get(list_key) or [])
             existing.extend(cli_vals)
             merged[list_key] = existing
+
+    if args.stdout_not_contains:
+        raw_existing = merged.get("stdout_not_contains")
+        if isinstance(raw_existing, str):
+            existing_snc = [raw_existing]
+        elif isinstance(raw_existing, list):
+            existing_snc = list(raw_existing)
+        else:
+            existing_snc = []
+        existing_snc.extend(args.stdout_not_contains)
+        merged["stdout_not_contains"] = existing_snc
+
+    if args.json_object:
+        raw_jo = merged.get("json_object")
+        if raw_jo is True:
+            existing_jo = ["stdout"]
+        elif isinstance(raw_jo, str):
+            existing_jo = [raw_jo]
+        elif isinstance(raw_jo, list):
+            existing_jo = list(raw_jo)
+        else:
+            existing_jo = []
+        existing_jo.extend(args.json_object)
+        merged["json_object"] = existing_jo
+
+    if args.file_not_contains:
+        raw_fnc = merged.get("file_not_contains")
+        if isinstance(raw_fnc, list):
+            existing_fnc = list(raw_fnc)
+        elif isinstance(raw_fnc, dict):
+            existing_fnc = [raw_fnc] if "path" in raw_fnc else [
+                {"path": k, "substrings": v if isinstance(v, list) else [v]}
+                for k, v in raw_fnc.items()
+            ]
+        else:
+            existing_fnc = []
+        for item in args.file_not_contains:
+            existing_fnc.append(_parse_file_not_contains_arg(item))
+        merged["file_not_contains"] = existing_fnc
+
+    if args.json_freshness:
+        raw_jf = merged.get("json_freshness_seconds")
+        if isinstance(raw_jf, list):
+            existing_jf = list(raw_jf)
+        elif isinstance(raw_jf, dict):
+            existing_jf = [raw_jf]
+        else:
+            existing_jf = []
+        for item in args.json_freshness:
+            existing_jf.append(_parse_json_freshness_arg(item))
+        merged["json_freshness_seconds"] = existing_jf
 
     return merged
 

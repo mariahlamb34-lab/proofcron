@@ -2,17 +2,49 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
 
 CHUNK_SIZE = 65536
+DEFAULT_ALLOW_FUTURE_SECONDS = 60.0
 
 SUPPORTED_JSON_OPS = frozenset(
     {"eq", "ne", "gt", "gte", "lt", "lte", "exists", "nonempty"}
 )
+
+INVARIANT_SPEC_KEYS = (
+    "expect_exit_code",
+    "timeout_seconds",
+    "min_duration_ms",
+    "max_duration_ms",
+    "min_stdout_bytes",
+    "stdout_regex",
+    "forbid_stdout_regex",
+    "stdout_not_contains",
+    "file_not_contains",
+    "json_object",
+    "json_freshness_seconds",
+    "require_file_exists",
+    "require_file_nonempty",
+    "require_file_changed",
+    "json_assertions",
+    "max_silence_seconds",
+    "watch_paths",
+)
+
+
+def extract_invariant_spec(spec: dict[str, Any]) -> dict[str, Any]:
+    """Return a canonical, secret-free subset of declarative invariant rules for commitment."""
+    out: dict[str, Any] = {}
+    for key in INVARIANT_SPEC_KEYS:
+        if key in spec and spec[key] is not None:
+            out[key] = spec[key]
+    return out
 
 
 def _sha256_file(path: Path) -> tuple[str, int]:
@@ -83,12 +115,84 @@ def resolve_path(raw_path: str | Path, workdir: Path) -> Path:
     return (workdir / p).resolve()
 
 
+def _normalize_json_object_targets(raw: Any) -> list[str]:
+    if raw is None or raw is False:
+        return []
+    if raw is True:
+        return ["stdout"]
+    if isinstance(raw, str):
+        s = raw.strip()
+        return [s] if s else []
+    if isinstance(raw, list):
+        out: list[str] = []
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                out.append(item.strip())
+        return out
+    return []
+
+
+def _normalize_json_freshness_rules(raw: Any) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if isinstance(raw, dict):
+        return [raw]
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, dict)]
+    return []
+
+
+def _normalize_str_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return [raw] if raw else []
+    if isinstance(raw, list):
+        return [str(x) for x in raw if isinstance(x, str) and x]
+    return []
+
+
+def _normalize_file_not_contains(raw: Any) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    if raw is None:
+        return pairs
+    if isinstance(raw, dict):
+        if "path" in raw:
+            raw = [raw]
+        else:
+            for path_key, needles in raw.items():
+                if not isinstance(path_key, str) or not path_key.strip():
+                    continue
+                for needle in _normalize_str_list(needles):
+                    pairs.append((path_key.strip(), needle))
+            return pairs
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            raw_path = item.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                continue
+            needles: list[str] = []
+            for key in ("substring", "text", "contains"):
+                val = item.get(key)
+                if isinstance(val, str) and val:
+                    needles.append(val)
+            for key in ("substrings", "patterns"):
+                needles.extend(_normalize_str_list(item.get(key)))
+            for needle in needles:
+                pairs.append((raw_path.strip(), needle))
+    return pairs
+
+
 def collect_watched_paths(spec: dict[str, Any], workdir: Path) -> list[Path]:
     """Gather all deduplicated artifact paths referenced by invariants or watch_paths."""
     ordered: list[Path] = []
     seen: set[Path] = set()
 
     def add(raw: str | Path) -> None:
+        if isinstance(raw, str) and raw.strip().lower() == "stdout":
+            return
         rp = resolve_path(raw, workdir)
         if rp not in seen:
             seen.add(rp)
@@ -109,6 +213,17 @@ def collect_watched_paths(spec: dict[str, Any], workdir: Path) -> list[Path]:
     for ja in spec.get("json_assertions") or []:
         if isinstance(ja, dict) and isinstance(ja.get("path"), str) and ja["path"].strip():
             add(ja["path"].strip())
+
+    for target in _normalize_json_object_targets(spec.get("json_object")):
+        add(target)
+
+    for rule in _normalize_json_freshness_rules(spec.get("json_freshness_seconds")):
+        raw_p = rule.get("path")
+        if isinstance(raw_p, str) and raw_p.strip():
+            add(raw_p.strip())
+
+    for raw_p, _ in _normalize_file_not_contains(spec.get("file_not_contains")):
+        add(raw_p)
 
     return ordered
 
@@ -197,6 +312,69 @@ def _eval_json_op(found: bool, actual: Any, op: str, expected: Any) -> tuple[boo
     return (ok, "ok" if ok else f"expected {op} {expected!r}, got {actual!r}")
 
 
+def _parse_timestamp_value(value: Any) -> tuple[bool, float | None, str]:
+    """Parse an ISO-8601 UTC timestamp string or numeric Unix epoch seconds into float epoch."""
+    if isinstance(value, bool):
+        return (False, None, "invalid_timestamp_type:bool")
+    if isinstance(value, (int, float)):
+        fval = float(value)
+        if not math.isfinite(fval) or fval < 0:
+            return (False, None, f"invalid_unix_epoch:{value!r}")
+        return (True, fval, "unix_epoch")
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return (False, None, "empty_timestamp_string")
+        iso = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+        try:
+            parsed = dt.datetime.fromisoformat(iso)
+        except ValueError:
+            return (False, None, f"invalid_iso8601_timestamp:{s[:60]!r}")
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return (True, parsed.timestamp(), "iso8601")
+    return (False, None, f"invalid_timestamp_type:{type(value).__name__}")
+
+
+def _load_json_target(
+    raw_target: str,
+    workdir: Path,
+    parsed_cache: dict[str, tuple[bool, Any, str | None]],
+    stdout_text: str | None = None,
+) -> tuple[str, bool, Any, str | None]:
+    if raw_target.strip().lower() == "stdout":
+        key = "__stdout__"
+        if key not in parsed_cache:
+            if stdout_text is None:
+                parsed_cache[key] = (False, None, "stdout_unavailable")
+            elif not stdout_text.strip():
+                parsed_cache[key] = (False, None, "empty_stdout")
+            else:
+                try:
+                    parsed_cache[key] = (True, json.loads(stdout_text), None)
+                except Exception as exc:
+                    parsed_cache[key] = (False, None, f"invalid_json:{exc}")
+        ok, doc, err = parsed_cache[key]
+        return ("stdout", ok, doc, err)
+
+    rp = str(resolve_path(raw_target, workdir))
+    if rp not in parsed_cache:
+        fp = Path(rp)
+        if not fp.is_file():
+            parsed_cache[rp] = (False, None, "file_missing")
+        else:
+            try:
+                parsed_cache[rp] = (
+                    True,
+                    json.loads(fp.read_text(encoding="utf-8")),
+                    None,
+                )
+            except Exception as exc:
+                parsed_cache[rp] = (False, None, f"invalid_json:{exc}")
+    ok, doc, err = parsed_cache[rp]
+    return (rp, ok, doc, err)
+
+
 def evaluate_file_and_json_invariants(
     spec: dict[str, Any],
     workdir: Path,
@@ -204,9 +382,12 @@ def evaluate_file_and_json_invariants(
     pre_snapshots: dict[str, dict[str, Any]] | None = None,
     last_verified_age_seconds: float | None = None,
     prior_receipts_exist: bool = False,
+    stdout_text: str | None = None,
+    now_ts: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Evaluate file existence/nonempty/changed, JSON Pointer assertions, and silence window."""
+    """Evaluate file existence/nonempty/changed, JSON object/assertions/freshness, sentinels, and silence window."""
     results: list[dict[str, Any]] = []
+    eval_now = dt.datetime.now(dt.timezone.utc).timestamp() if now_ts is None else float(now_ts)
 
     # 1. require_file_changed (only when pre_snapshots are supplied)
     if pre_snapshots is not None:
@@ -279,35 +460,50 @@ def evaluate_file_and_json_invariants(
             }
         )
 
-    # 4. json_assertions
     parsed_cache: dict[str, tuple[bool, Any, str | None]] = {}
+
+    # 4. json_object (target file or stdout must parse as a JSON object / dict)
+    for raw_target in _normalize_json_object_targets(spec.get("json_object")):
+        target_label, loaded_ok, doc, load_err = _load_json_target(
+            raw_target, workdir, parsed_cache, stdout_text=stdout_text
+        )
+        if not loaded_ok:
+            results.append(
+                {
+                    "invariant": "json_object",
+                    "target": target_label,
+                    "verdict": "fail",
+                    "actual_type": None,
+                    "reason": load_err,
+                }
+            )
+            continue
+        is_obj = isinstance(doc, dict)
+        actual_type = type(doc).__name__
+        results.append(
+            {
+                "invariant": "json_object",
+                "target": target_label,
+                "verdict": "pass" if is_obj else "fail",
+                "actual_type": actual_type,
+                "reason": "json_object" if is_obj else f"expected_json_object_got_{actual_type}",
+            }
+        )
+
+    # 5. json_assertions
     for assertion in spec.get("json_assertions") or []:
         raw_p = assertion["path"]
         pointer = str(assertion.get("pointer", ""))
         op = str(assertion.get("op", "eq"))
         expected = assertion.get("value")
-        rp = str(resolve_path(raw_p, workdir))
-
-        if rp not in parsed_cache:
-            fp = Path(rp)
-            if not fp.is_file():
-                parsed_cache[rp] = (False, None, "file_missing")
-            else:
-                try:
-                    parsed_cache[rp] = (
-                        True,
-                        json.loads(fp.read_text(encoding="utf-8")),
-                        None,
-                    )
-                except Exception as exc:
-                    parsed_cache[rp] = (False, None, f"invalid_json:{exc}")
-
-        loaded_ok, doc, load_err = parsed_cache[rp]
+        target_label, loaded_ok, doc, load_err = _load_json_target(
+            raw_p, workdir, parsed_cache, stdout_text=stdout_text
+        )
         if not loaded_ok:
             results.append(
                 {
                     "invariant": "json_assertion",
-                    "target": f"{rp}#{pointer}",
+                    "target": f"{target_label}#{pointer}",
                     "op": op,
                     "expected": expected,
                     "actual": None,
@@ -328,7 +524,7 @@ def evaluate_file_and_json_invariants(
         results.append(
             {
                 "invariant": "json_assertion",
-                "target": f"{rp}#{pointer}",
+                "target": f"{target_label}#{pointer}",
                 "op": op,
                 "expected": expected,
                 "actual": actual_val if ok or detail != "pointer_not_found" else None,
@@ -337,7 +533,154 @@ def evaluate_file_and_json_invariants(
             }
         )
 
-    # 5. max_silence_seconds
+    # 6. json_freshness_seconds
+    for rule in _normalize_json_freshness_rules(spec.get("json_freshness_seconds")):
+        raw_p = str(rule.get("path", ""))
+        pointer = str(rule.get("pointer", rule.get("json_path", "")))
+        raw_max_age = rule.get("max_age_seconds", rule.get("max_age", rule.get("seconds")))
+        allow_future = float(rule.get("allow_future_seconds", DEFAULT_ALLOW_FUTURE_SECONDS))
+
+        if raw_max_age is None or isinstance(raw_max_age, bool):
+            results.append(
+                {
+                    "invariant": "json_freshness_seconds",
+                    "target": f"{raw_p}#{pointer}",
+                    "max_age_seconds": None,
+                    "actual_age_seconds": None,
+                    "verdict": "fail",
+                    "reason": "missing_max_age_seconds",
+                }
+            )
+            continue
+        max_age = float(raw_max_age)
+
+        target_label, loaded_ok, doc, load_err = _load_json_target(
+            raw_p, workdir, parsed_cache, stdout_text=stdout_text
+        )
+        if not loaded_ok:
+            results.append(
+                {
+                    "invariant": "json_freshness_seconds",
+                    "target": f"{target_label}#{pointer}",
+                    "max_age_seconds": max_age,
+                    "actual_age_seconds": None,
+                    "verdict": "fail",
+                    "reason": load_err,
+                }
+            )
+            continue
+
+        try:
+            found, actual_val = resolve_json_pointer(doc, pointer)
+        except ValueError as exc:
+            results.append(
+                {
+                    "invariant": "json_freshness_seconds",
+                    "target": f"{target_label}#{pointer}",
+                    "max_age_seconds": max_age,
+                    "actual_age_seconds": None,
+                    "verdict": "fail",
+                    "reason": str(exc),
+                }
+            )
+            continue
+
+        if not found:
+            results.append(
+                {
+                    "invariant": "json_freshness_seconds",
+                    "target": f"{target_label}#{pointer}",
+                    "max_age_seconds": max_age,
+                    "actual_age_seconds": None,
+                    "verdict": "fail",
+                    "reason": "pointer_not_found",
+                }
+            )
+            continue
+
+        ts_ok, parsed_ts, ts_detail = _parse_timestamp_value(actual_val)
+        if not ts_ok or parsed_ts is None:
+            results.append(
+                {
+                    "invariant": "json_freshness_seconds",
+                    "target": f"{target_label}#{pointer}",
+                    "max_age_seconds": max_age,
+                    "actual_value": actual_val,
+                    "actual_age_seconds": None,
+                    "verdict": "fail",
+                    "reason": ts_detail,
+                }
+            )
+            continue
+
+        age_sec = eval_now - parsed_ts
+        if age_sec < -allow_future:
+            ok = False
+            reason = f"timestamp_in_future({-age_sec:.2f}s > skew {allow_future:.2f}s)"
+        elif age_sec > max_age:
+            ok = False
+            reason = f"stale_timestamp({age_sec:.2f}s > {max_age:.2f}s)"
+        else:
+            ok = True
+            reason = f"fresh({age_sec:.2f}s <= {max_age:.2f}s)"
+
+        results.append(
+            {
+                "invariant": "json_freshness_seconds",
+                "target": f"{target_label}#{pointer}",
+                "max_age_seconds": max_age,
+                "actual_value": actual_val,
+                "actual_age_seconds": round(age_sec, 3),
+                "verdict": "pass" if ok else "fail",
+                "reason": reason,
+            }
+        )
+
+    # 7. file_not_contains
+    text_cache: dict[str, tuple[bool, str, str | None]] = {}
+    for raw_p, needle in _normalize_file_not_contains(spec.get("file_not_contains")):
+        rp = str(resolve_path(raw_p, workdir))
+        if rp not in text_cache:
+            fp = Path(rp)
+            if not fp.is_file():
+                text_cache[rp] = (False, "", "file_missing")
+            else:
+                try:
+                    text_cache[rp] = (
+                        True,
+                        fp.read_text(encoding="utf-8", errors="replace"),
+                        None,
+                    )
+                except Exception as exc:
+                    text_cache[rp] = (False, "", f"read_error:{exc}")
+
+        ok_read, content, read_err = text_cache[rp]
+        if not ok_read:
+            results.append(
+                {
+                    "invariant": "file_not_contains",
+                    "target": rp,
+                    "forbidden": needle,
+                    "verdict": "fail",
+                    "reason": read_err,
+                }
+            )
+            continue
+
+        found_bad = needle in content
+        results.append(
+            {
+                "invariant": "file_not_contains",
+                "target": rp,
+                "forbidden": needle,
+                "verdict": "fail" if found_bad else "pass",
+                "reason": (
+                    f"forbidden_substring_found:{needle[:60]!r}" if found_bad else "absent"
+                ),
+            }
+        )
+
+    # 8. max_silence_seconds
     max_silence = spec.get("max_silence_seconds")
     if max_silence is not None:
         limit_sec = float(max_silence)
@@ -370,6 +713,27 @@ def evaluate_file_and_json_invariants(
         )
 
     return results
+
+
+def evaluate_stdout_not_contains(
+    spec: dict[str, Any], stdout_text: str
+) -> list[dict[str, Any]]:
+    """Evaluate literal forbidden substrings against stdout."""
+    verdicts: list[dict[str, Any]] = []
+    for needle in _normalize_str_list(spec.get("stdout_not_contains")):
+        found_bad = needle in stdout_text
+        verdicts.append(
+            {
+                "invariant": "stdout_not_contains",
+                "target": "stdout",
+                "forbidden": needle,
+                "verdict": "fail" if found_bad else "pass",
+                "reason": (
+                    f"forbidden_substring_found:{needle[:60]!r}" if found_bad else "absent"
+                ),
+            }
+        )
+    return verdicts
 
 
 def evaluate_execution_invariants(
@@ -478,5 +842,7 @@ def evaluate_execution_invariants(
                 "reason": "absent" if ok else f"forbidden_match:{m.group(0)[:60]!r}",
             }
         )
+
+    verdicts.extend(evaluate_stdout_not_contains(spec, stdout_text))
 
     return (command_ok, verdicts)

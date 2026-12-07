@@ -16,12 +16,16 @@ from .invariants import (
     collect_watched_paths,
     evaluate_execution_invariants,
     evaluate_file_and_json_invariants,
+    evaluate_stdout_not_contains,
+    extract_invariant_spec,
     resolve_path,
     snapshot_artifact,
 )
 from .receipt import (
     build_receipt,
+    compute_commit_hash,
     compute_pre_commitment,
+    get_last_receipt_hash,
     summarize_ledger_status,
     utc_iso,
 )
@@ -80,20 +84,31 @@ def execute_job(
         base = spec_dir if spec_dir is not None else workdir
         seckey, _ = load_keyfile(resolve_path(effective_key, base))
 
-    # 1. Inspect prior ledger state BEFORE running so max_silence_seconds measures true pre-run gap
+    # 1. Inspect prior ledger state BEFORE running (silence gap + hash-chain tip)
     prior_exists = False
     prior_age_sec: float | None = None
+    prev_receipt_hash: str | None = None
     start_epoch = dt.datetime.now(dt.timezone.utc).timestamp()
     if ledger_target is not None and ledger_target.is_file():
         st = summarize_ledger_status(ledger_target, job_id=job_id, now_ts=start_epoch)
         prior_exists = st["total_receipts"] > 0
         prior_age_sec = st["age_since_last_verified_seconds"]
+        prev_receipt_hash = get_last_receipt_hash(ledger_target)
 
-    # 2. Capture pre-run snapshots of all watched output artifacts BEFORE executing command
+    # 2. Capture pre-run snapshots & compute pre-run SHA-256 commitments BEFORE executing command
     watched_paths = collect_watched_paths(spec, workdir)
     pre_snapshots = {str(p): snapshot_artifact(p) for p in watched_paths}
     started_at = utc_iso(start_epoch)
+    invariant_spec = extract_invariant_spec(spec)
     pre_commitment = compute_pre_commitment(job_id, command, started_at, pre_snapshots)
+    commit_hash = compute_commit_hash(
+        job_id=job_id,
+        command=command,
+        workdir=str(workdir),
+        invariant_spec=invariant_spec,
+        prev_receipt_hash=prev_receipt_hash,
+        started_at=started_at,
+    )
 
     # 3. Execute command with bounded timeout
     t0 = time.perf_counter()
@@ -129,7 +144,7 @@ def execute_job(
     # 4. Capture post-run artifact snapshots
     post_snapshots = {str(p): snapshot_artifact(p) for p in watched_paths}
 
-    # 5. Evaluate execution + artifact/JSON invariants
+    # 5. Evaluate execution + artifact/JSON/freshness/sentinel invariants
     command_ok, exec_verdicts = evaluate_execution_invariants(
         spec,
         exit_code=cmd_exit_code,
@@ -145,6 +160,7 @@ def execute_job(
         pre_snapshots=pre_snapshots,
         last_verified_age_seconds=prior_age_sec,
         prior_receipts_exist=prior_exists,
+        stdout_text=stdout_text,
     )
     all_invariants = exec_verdicts + artifact_verdicts
     non_exit_failures = [
@@ -188,6 +204,9 @@ def execute_job(
         invariants=all_invariants,
         verdict=verdict,
         seckey=seckey,
+        invariant_spec=invariant_spec,
+        prev_receipt_hash=prev_receipt_hash,
+        commit_hash=commit_hash,
     )
 
     if ledger_target is not None:
@@ -204,8 +223,10 @@ def check_invariants_readonly(
     *,
     workdir: str | Path | None = None,
     ledger_path: str | Path | None = None,
+    stdout: str | None = None,
+    now_ts: float | None = None,
 ) -> dict[str, Any]:
-    """Read-only evaluation of file, JSON Pointer, and ledger silence invariants (MCP-safe)."""
+    """Read-only evaluation of file, JSON, freshness, sentinel, and silence invariants (MCP-safe)."""
     wd = Path(workdir).expanduser().resolve() if workdir else Path.cwd().resolve()
     watched = collect_watched_paths(spec, wd)
     snapshots = {str(p): snapshot_artifact(p) for p in watched}
@@ -216,17 +237,24 @@ def check_invariants_readonly(
     if eff_ledger:
         lp = resolve_path(eff_ledger, wd)
         if lp.is_file():
-            st = summarize_ledger_status(lp, job_id=spec.get("job_id"))
+            st = summarize_ledger_status(lp, job_id=spec.get("job_id"), now_ts=now_ts)
             prior_exists = st["total_receipts"] > 0
             prior_age_sec = st["age_since_last_verified_seconds"]
 
-    verdicts = evaluate_file_and_json_invariants(
-        spec,
-        workdir=wd,
-        post_snapshots=snapshots,
-        pre_snapshots=None,
-        last_verified_age_seconds=prior_age_sec,
-        prior_receipts_exist=prior_exists,
+    verdicts: list[dict[str, Any]] = []
+    if stdout is not None:
+        verdicts.extend(evaluate_stdout_not_contains(spec, stdout))
+    verdicts.extend(
+        evaluate_file_and_json_invariants(
+            spec,
+            workdir=wd,
+            post_snapshots=snapshots,
+            pre_snapshots=None,
+            last_verified_age_seconds=prior_age_sec,
+            prior_receipts_exist=prior_exists,
+            stdout_text=stdout,
+            now_ts=now_ts,
+        )
     )
     failed = [v for v in verdicts if v["verdict"] == "fail"]
     return {
