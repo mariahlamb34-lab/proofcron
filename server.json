@@ -1,0 +1,24 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "sh.surge.neonlive/proofcron",
+  "title": "ProofCron — Output-Invariant Cron & BIP-340 Witness",
+  "description": "Zero-dependency output-invariant cron wrapper & BIP-340 signed execution receipt ledger",
+  "version": "0.1.0",
+  "websiteUrl": "https://github.com/mariahlamb34-lab/proofcron",
+  "repository": {
+    "url": "https://github.com/mariahlamb34-lab/proofcron",
+    "source": "github",
+    "id": "1486351282"
+  },
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/mariahlamb34-lab/proofcron/releases/download/v0.1.0/proofcron-0.1.0.mcpb",
+      "version": "0.1.0",
+      "fileSha256": "55baa592e810630950a86302d77cd590267fc64bdc8608ae4b8a8e9b54db57a0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
